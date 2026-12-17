@@ -82,6 +82,26 @@ func TestSyncTaskDeleteSrcRoundTrip(t *testing.T) {
 	}
 }
 
+// TestListSyncTasksByConfigUID 多配置队列的按归属过滤查询（守护 loadPendingTasks 用）
+func TestListSyncTasksByConfigUID(t *testing.T) {
+	s := testStore(t)
+	for _, cfg := range []string{"cfg-a", "cfg-b"} {
+		if err := s.UpsertSyncTask(&SyncTaskRow{
+			ConfigUID: cfg, SrcPath: "/src/" + cfg + ".mkv", DstPath: "/dst/" + cfg + ".mkv",
+			State: "failed",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := s.ListSyncTasksByConfigUID("cfg-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].ConfigUID != "cfg-a" || rows[0].DstPath != "/dst/cfg-a.mkv" {
+		t.Fatalf("只应返回 cfg-a 任务，got %+v", rows)
+	}
+}
+
 func TestModuleConfigEncryptedRoundTrip(t *testing.T) {
 	s := testStore(t)
 	cfg := map[string]interface{}{"id": "demo", "token": "top-secret", "cron": "0 0 * * * *"}

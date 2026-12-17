@@ -217,7 +217,7 @@ func TestDaemonWaitSpeedHoldsThenDecays(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go waitCopyDoneWith(ctx, client, logger, cfgID, "/dst/a.mkv", file, 200_000_000, nil)
+	go waitCopyDoneWith(ctx, client, logger, cfgID, "/src/a.mkv", "/dst/a.mkv", file, 200_000_000, "", nil)
 
 	// 速度出现（10%→12%，40MB/tick）
 	waitProgressCond(t, cfgID, file, 3*time.Second, func(p *CopyProgress) bool {
@@ -264,7 +264,7 @@ func TestDaemonWaitSkipsSpeedWhenTotalBytesZero(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go waitCopyDoneWith(ctx, client, logger, cfgID, "/dst/a.mkv", file, 100, nil)
+	go waitCopyDoneWith(ctx, client, logger, cfgID, "/src/a.mkv", "/dst/a.mkv", file, 100, "", nil)
 
 	// 跨 3 个 info 轮（progress 10→20→30），速度必须始终为 0
 	deadline := time.Now().Add(3 * time.Second)

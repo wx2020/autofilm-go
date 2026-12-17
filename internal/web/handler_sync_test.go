@@ -136,7 +136,7 @@ func TestCancelSyncTaskEndpoint(t *testing.T) {
 	}
 	logger := logrus.New()
 	logger.SetLevel(logrus.ErrorLevel)
-	d := alistsync.NewRetryDaemon(client, nil, &alistsync.RetryConfig{MaxAttempts: 3}, true, logger)
+	d := alistsync.NewRetryDaemon(client, nil, "c1", &alistsync.RetryConfig{MaxAttempts: 3}, true, logger)
 	t.Cleanup(d.Stop)
 
 	mkTask := func(t *testing.T, dst, state string, nextRetry *time.Time) *storage.SyncTaskRow {

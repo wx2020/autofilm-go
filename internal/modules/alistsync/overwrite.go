@@ -32,12 +32,17 @@ func ShouldOverwrite(policy OverwritePolicy, src, existing *alist.AlistPath) boo
 		if existing == nil {
 			return true
 		}
+		// 目标大小与源不一致：可能是上次失败/被中断留下的半截文件（mtime 常更新于源），
+		// 按时间会误判已同步，必须重新同步。
+		if src.Size != existing.Size {
+			return true
+		}
 		srcModified := parseTime(src.Modified)
 		dstModified := parseTime(existing.Modified)
 		if srcModified.IsZero() || dstModified.IsZero() {
-			// 时间不可比（格式未知）：退化为大小比对，大小一致视为已同步，
+			// 时间不可比（格式未知）：大小已在上面比对一致，视为已同步，
 			// 避免一方零时间导致“永远更新/永远跳过”
-			return src.Size != existing.Size
+			return false
 		}
 		return srcModified.After(dstModified)
 	default:

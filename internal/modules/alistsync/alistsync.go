@@ -83,7 +83,7 @@ func New(cfg *Config) (*AlistSync, error) {
 		logger: core.GetLogger(),
 	}
 
-	as.daemon = NewRetryDaemon(client, queue, &cfg.Retry, cfg.RetryEnabled, as.logger)
+	as.daemon = NewRetryDaemon(client, queue, cfg.ID, &cfg.Retry, cfg.RetryEnabled, as.logger)
 
 	return as, nil
 }

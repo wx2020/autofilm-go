@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,14 +13,17 @@ import (
 )
 
 // newStubServer 起 Alist httptest 桩：copy 计数、fs/get 按 size 返回。
+// 目标 /dst/a.mkv 在 copy 被调用前不存在（模拟待重试），copy 提交后变为完整（100）。
 // 返回 server、copy 命中计数指针（用指针避免闭包重绑）。
 func newStubServer(t *testing.T, getSize int64) (*httptest.Server, *int) {
 	t.Helper()
 	copies := new(int)
+	var copied atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/fs/copy":
 			*copies++
+			copied.Store(true)
 			w.Write([]byte(`{"code":200,"message":"ok","data":{"task":[1]}}`))
 		case "/api/fs/get":
 			var req struct {
@@ -30,9 +34,15 @@ func newStubServer(t *testing.T, getSize int64) (*httptest.Server, *int) {
 				w.Write([]byte(`{"code":404,"message":"object not found"}`))
 				return
 			}
+			if req.Path == "/dst/a.mkv" && !copied.Load() {
+				w.Write([]byte(`{"code":404,"message":"object not found"}`))
+				return
+			}
 			w.Write([]byte(`{"code":200,"message":"ok","data":{"name":"a.mkv","size":` + itoa(getSize) + `,"is_dir":false}}`))
 		case "/api/fs/remove":
 			w.Write([]byte(`{"code":200,"message":"ok","data":{}}`))
+		case "/api/admin/task/copy/undone":
+			w.Write([]byte(`{"code":200,"message":"ok","data":[]}`))
 		case "/api/me":
 			w.Write([]byte(`{"code":200,"message":"ok","data":{"base_path":"/","id":1}}`))
 		default:
@@ -63,7 +73,7 @@ func newTestSync(t *testing.T, retryEnabled bool) (*AlistSync, *QueueManager, *R
 		cfg.Retry = RetryConfig{MaxAttempts: 10, Backoff: "expo"}
 	}
 	queue := NewQueueManager(t.TempDir(), logger)
-	daemon := NewRetryDaemon(client, queue, &cfg.Retry, retryEnabled, logger)
+	daemon := NewRetryDaemon(client, queue, cfg.ID, &cfg.Retry, retryEnabled, logger)
 	as := &AlistSync{config: cfg, client: client, queue: queue, daemon: daemon, logger: logger}
 	return as, queue, daemon, copies
 }

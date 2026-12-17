@@ -177,6 +177,28 @@ func (as *AlistSync) copyOne(ctx context.Context, pair PairConfig, f alist.Alist
 		return false, false, true, nil
 	}
 
+	// 提交前先查 OpenList 在途 copy 任务：目标不可见（云驱动上传中）时重启/重跑
+	// 若直接再提交会造成同一文件重复上传。命中则接管等待，不删旧目标也不重提。
+	// 查询失败保守跳过本轮，宁延迟不把探测抖动变成重复复制。
+	runningTask, err := findRunningCopyTask(ctx, as.client, f.FullPath, dstPath)
+	if err != nil {
+		as.logger.Warnf("查询服务端在途复制任务失败，跳过 %s: %v", dstPath, err)
+		return false, true, false, nil
+	}
+	if runningTask != nil {
+		as.logger.Infof("发现目标在途复制任务，接管等待: %s -> %s (task=%s)", f.FullPath, dstPath, runningTask.ID)
+		done, stoppedFlag := as.waitCopyDone(ctx, f.FullPath, dstPath, fileName, f.Size, runningTask.ID)
+		if stoppedFlag {
+			return false, false, true, nil
+		}
+		if done {
+			as.logger.Infof("已复制（接管在途任务）: %s -> %s", f.FullPath, dstPath)
+			return as.afterCopied(ctx, pair, f.FullPath, dstPath)
+		}
+		as.enqueueFailed(ctx, pair, f.FullPath, dstPath, fmt.Errorf("在途复制任务未完成"))
+		return false, false, false, fmt.Errorf("接管复制 %s -> %s 未完成（已入重试队列）", f.FullPath, dstPath)
+	}
+
 	// 目标已存在且策略允许覆盖时，先删旧目标，避免服务端撞名自动改名
 	if existing, err := as.client.FSGetNoRetry(ctx, dstPath); err == nil && existing != nil {
 		if err := as.client.FSRemove(ctx, dstDir, []string{dstName}); err != nil {
@@ -190,7 +212,7 @@ func (as *AlistSync) copyOne(ctx context.Context, pair PairConfig, f alist.Alist
 			return false, true, false, nil
 		}
 		// 歧义失败：提交可能已受理，看目标裁决
-		done, stoppedFlag := as.waitCopyDone(ctx, dstPath, fileName, f.Size)
+		done, stoppedFlag := as.waitCopyDone(ctx, f.FullPath, dstPath, fileName, f.Size, "")
 		if stoppedFlag {
 			return false, false, true, nil
 		}
@@ -202,7 +224,7 @@ func (as *AlistSync) copyOne(ctx context.Context, pair PairConfig, f alist.Alist
 		return false, false, false, fmt.Errorf("复制 %s -> %s 失败（已入重试队列）: %w", f.FullPath, dstPath, err)
 	}
 	// code 200 仅表示已提交：看目标裁决
-	done, stoppedFlag := as.waitCopyDone(ctx, dstPath, fileName, f.Size)
+	done, stoppedFlag := as.waitCopyDone(ctx, f.FullPath, dstPath, fileName, f.Size, "")
 	if stoppedFlag {
 		return false, false, true, nil
 	}
@@ -261,8 +283,9 @@ func (as *AlistSync) enqueueFailed(ctx context.Context, pair PairConfig, srcFull
 // waitCopyDone 等复制完成：只看 undone/done/info 三接口与目标状态，不设墙钟超时。
 // 返回 (完成, 手动停止)。worker 路径注入取消检查（单文件/配置级停止），
 // 命中即尽力服务端取消并返回停止结论；守护重试路径不注入（队列任务取消走 CancelTaskFromDaemons）。
-func (as *AlistSync) waitCopyDone(ctx context.Context, dstPath, fileName string, wantSize int64) (bool, bool) {
-	return waitCopyDoneWith(ctx, as.client, as.logger, as.config.ID, dstPath, fileName, wantSize, func() bool {
+// initialTaskID 非空时表示接管已存在的后台任务（提交前匹配到在途任务）。
+func (as *AlistSync) waitCopyDone(ctx context.Context, srcPath, dstPath, fileName string, wantSize int64, initialTaskID string) (bool, bool) {
+	return waitCopyDoneWith(ctx, as.client, as.logger, as.config.ID, srcPath, dstPath, fileName, wantSize, initialTaskID, func() bool {
 		return IsCopyCanceled(as.config.ID, fileName) || IsConfigCancelAll(as.config.ID)
 	})
 }
@@ -278,14 +301,14 @@ func (as *AlistSync) waitCopyDone(ctx context.Context, dstPath, fileName string,
 //
 // cancelCheck 非空且返回 true 时（手动停止）：尽力取消服务端任务、清理残留目标，
 // 返回 (false, true)=手动停止，调用方不得入重试队列。
-func waitCopyDoneWith(ctx context.Context, client *alist.AlistClient, logger *logrus.Logger, configID, dstPath, fileName string, wantSize int64, cancelCheck func() bool) (bool, bool) {
+func waitCopyDoneWith(ctx context.Context, client *alist.AlistClient, logger *logrus.Logger, configID, srcPath, dstPath, fileName string, wantSize int64, initialTaskID string, cancelCheck func() bool) (bool, bool) {
 	// stopped 手动停止收尾：服务端取消尽力而为（失败仅记日志），残留目标清理
 	// 与失败路径同款（不清理会让覆盖策略误判已同步）。
 	stopped := func(boundTaskID string) bool {
 		if cancelCheck == nil || !cancelCheck() {
 			return false
 		}
-		cancelServerCopy(ctx, client, logger, boundTaskID, fileName)
+		cancelServerCopy(ctx, client, logger, boundTaskID, srcPath, dstPath, fileName)
 		removePartialWith(ctx, client, logger, dstPath)
 		logger.Infof("复制已被手动停止: %s", dstPath)
 		return true
@@ -317,12 +340,8 @@ func waitCopyDoneWith(ctx context.Context, client *alist.AlistClient, logger *lo
 		if err != nil {
 			return nil
 		}
-		for i := range tasks {
-			if strings.Contains(tasks[i].Name, fileName) {
-				return &tasks[i]
-			}
-		}
-		return nil
+		// undone 里可能混有取消中/终态残留，不能绑定；done 列表里取终态任务定性。
+		return matchCopyTask(tasks, srcPath, dstPath, !done)
 	}
 
 	// 速度：服务端任务字节数差分（与 OpenList UI 同口径）。任务接口不回速度，
@@ -358,9 +377,12 @@ func waitCopyDoneWith(ctx context.Context, client *alist.AlistClient, logger *lo
 	}
 	reportProgress(0)
 
-	var taskID string
-	boundLogged, everBound, missCount := false, false, 0
-	if stopped("") {
+	taskID := initialTaskID
+	boundLogged, everBound, missCount := false, initialTaskID != "", 0
+	if initialTaskID != "" {
+		logger.Debugf("复制 %s 接管已绑定的后台任务 %s", dstPath, initialTaskID)
+	}
+	if stopped(taskID) {
 		return false, true
 	}
 	ticker := time.NewTicker(copyPollInterval)
@@ -442,7 +464,7 @@ func waitCopyDoneWith(ctx context.Context, client *alist.AlistClient, logger *lo
 // cancelServerCopy 尽力取消服务端复制任务：优先用已绑定的 tid，否则按文件名
 // 在 copy/undone 表重新定位。失败仅记日志不算错误——本地已不再等待该任务，
 // 服务端即使继续拷完，目标校验也只影响服务端自身状态，不影响本方停止结论。
-func cancelServerCopy(ctx context.Context, client *alist.AlistClient, logger *logrus.Logger, boundTaskID, fileName string) {
+func cancelServerCopy(ctx context.Context, client *alist.AlistClient, logger *logrus.Logger, boundTaskID, srcPath, dstPath, fileName string) {
 	id := boundTaskID
 	if id == "" {
 		tasks, err := client.ListTasks(ctx, "copy", false)
@@ -450,11 +472,8 @@ func cancelServerCopy(ctx context.Context, client *alist.AlistClient, logger *lo
 			logger.Warnf("停止复制：查询服务端任务列表失败（忽略）: %v", err)
 			return
 		}
-		for i := range tasks {
-			if strings.Contains(tasks[i].Name, fileName) {
-				id = tasks[i].ID
-				break
-			}
+		if task := matchCopyTask(tasks, srcPath, dstPath, true); task != nil {
+			id = task.ID
 		}
 	}
 	if id == "" {

@@ -135,7 +135,7 @@ func TestQueueFlatPathChineseRoundTrip(t *testing.T) {
 
 func TestRetryBackoffGrows(t *testing.T) {
 	rand.Seed(1)
-	d := NewRetryDaemon(nil, nil, &RetryConfig{MaxAttempts: 10, Backoff: "expo", Jitter: 0}, true, logrus.New())
+	d := NewRetryDaemon(nil, nil, "sync-a", &RetryConfig{MaxAttempts: 10, Backoff: "expo", Jitter: 0}, true, logrus.New())
 	now := time.Now()
 	first := d.calcNextRetry(1).Sub(now)
 	second := d.calcNextRetry(2).Sub(now)

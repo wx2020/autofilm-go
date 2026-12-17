@@ -12,10 +12,14 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
+// daemonPollInterval 守护轮询间隔（var 仅为测试可缩短；生产 15s）
+var daemonPollInterval = 15 * time.Second
+
 // RetryDaemon 守护重试协程
 type RetryDaemon struct {
 	client       *alist.AlistClient
 	queue        *QueueManager
+	configID     string
 	config       *RetryConfig
 	retryEnabled bool
 	logger       *logrus.Logger
@@ -63,10 +67,11 @@ func CancelTaskFromDaemons(taskID, alistTaskID string) {
 
 // NewRetryDaemon 创建守护重试协程。retryEnabled=false 时不重排失败任务
 // （热重载后由调用方负责清空该配置的队列任务）
-func NewRetryDaemon(client *alist.AlistClient, queue *QueueManager, config *RetryConfig, retryEnabled bool, logger *logrus.Logger) *RetryDaemon {
+func NewRetryDaemon(client *alist.AlistClient, queue *QueueManager, configID string, config *RetryConfig, retryEnabled bool, logger *logrus.Logger) *RetryDaemon {
 	d := &RetryDaemon{
 		client:       client,
 		queue:        queue,
+		configID:     configID,
 		config:       config,
 		retryEnabled: retryEnabled,
 		logger:       logger,
@@ -143,10 +148,22 @@ func (d *RetryDaemon) loop(ctx context.Context) {
 
 	d.logger.Info("同步守护协程已启动")
 
-	// 启动时加载磁盘上所有未完成的任务
+	// 启动时加载磁盘上本配置未完成的任务
 	d.loadPendingTasks()
 
-	ticker := time.NewTicker(15 * time.Second)
+	// stopCh 关闭时取消本轮 poll 使用的子 ctx：waitCopyDoneWith 可感知停止及时退出，
+	// 避免守护替换/热重载时 Stop() 阻塞在 wg.Wait()。
+	loopCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-d.stopCh:
+			cancel()
+		case <-loopCtx.Done():
+		}
+	}()
+
+	ticker := time.NewTicker(daemonPollInterval)
 	defer ticker.Stop()
 
 	for {
@@ -157,13 +174,13 @@ func (d *RetryDaemon) loop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			d.pollTasks(ctx)
+			d.pollTasks(loopCtx)
 		}
 	}
 }
 
 func (d *RetryDaemon) loadPendingTasks() {
-	tasks, err := d.queue.LoadAll()
+	tasks, err := d.queue.LoadByConfigID(d.configID)
 	if err != nil {
 		d.logger.Errorf("加载队列任务失败: %v", err)
 		return
@@ -288,14 +305,22 @@ func (d *RetryDaemon) checkRetryTask(ctx context.Context, task *SyncTask) {
 		return
 	}
 
-	d.logger.Infof("正在重试同步任务: %s -> %s (第 %d 次)", task.SrcPath, task.DstPath, task.Attempts+1)
-
-	// 直拷任务（无 AlistTaskID、无 RawURL）：直接 FSCopy 重提 + 状态裁决
+	// 直拷任务（无 AlistTaskID、无 RawURL）：先裁决目标与 OpenList 在途任务，再决定是否提交。
+	// 禁止在目标存在时盲发 FSCopy（OpenList 会 403 file exists，随后 retryFailed 清理残留
+	// 会把已完整的目标删掉）；目标不可见时也不能盲目重提（会重复上传同一文件）。
 	if task.AlistTaskID == "" && task.RawURL == "" {
 		dstDir := dstDirFromPath(task.DstPath)
 		srcDir := dstDirFromPath(task.SrcPath)
 		srcName := fileNameFromPath(task.SrcPath)
-		if err := d.client.FSCopy(ctx, srcDir, dstDir, []string{srcName}); err != nil {
+		fileName := fileNameFromPath(task.DstPath)
+
+		// 源大小用于目标完整性裁决；源已消失视同完成（与 FSCopy 返回 not found 语义一致）
+		var wantSize int64
+		src, err := d.client.FSGetNoRetry(ctx, task.SrcPath)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			if alist.IsNotFound(err) {
 				d.logger.Infof("重试源已消失，任务完成（无待同步）: %s", task.SrcPath)
 				task.State = "succeeded"
@@ -304,36 +329,79 @@ func (d *RetryDaemon) checkRetryTask(ctx context.Context, task *SyncTask) {
 				d.RemoveTask(task.ID)
 				return
 			}
-			d.retryFailed(ctx, task, err)
+			d.logger.Warnf("重试前查询源文件失败，本轮跳过 %s: %v", task.SrcPath, err)
 			return
 		}
-		fileName := fileNameFromPath(task.DstPath)
-		var wantSize int64
-		if src, err := d.client.FSGetNoRetry(ctx, task.SrcPath); err == nil && src != nil {
+		if src != nil {
 			wantSize = src.Size
 		}
+
+		// 1) 先判目标：已存在且大小吻合 → 直接成功收尾（不 copy、不 remove）
+		existing, ferr := d.client.FSGetNoRetry(ctx, task.DstPath)
+		if ferr != nil && !alist.IsNotFound(ferr) {
+			if ctx.Err() != nil {
+				return
+			}
+			d.logger.Warnf("重试前检查目标状态失败，本轮跳过 %s: %v", task.DstPath, ferr)
+			return
+		}
+		if ferr == nil && existing != nil && (wantSize <= 0 || existing.Size == wantSize) {
+			d.logger.Infof("重试目标已完整，按成功收尾: %s -> %s", task.SrcPath, task.DstPath)
+			d.finishRetrySuccess(ctx, task)
+			return
+		}
+
+		// 2) 目标缺失或不完整：先查 OpenList 在途 copy 任务，命中则接管等待；
+		//    查询失败保守跳过本轮，不提交新复制。
+		runningTask, lerr := findRunningCopyTask(ctx, d.client, task.SrcPath, task.DstPath)
+		if lerr != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			d.logger.Warnf("查询服务端在途复制任务失败，跳过重试提交 %s: %v", task.DstPath, lerr)
+			return
+		}
+		initialTaskID := ""
+		if runningTask != nil {
+			initialTaskID = runningTask.ID
+			d.logger.Infof("重试发现目标在途复制任务，接管等待: %s -> %s (task=%s)", task.SrcPath, task.DstPath, runningTask.ID)
+		} else {
+			// 未命中在途任务才清理不完整残留（安全前提：已确认无匹配运行中任务），再提交
+			if existing != nil {
+				removePartialWith(ctx, d.client, d.logger, task.DstPath)
+			}
+			d.logger.Infof("正在重试同步任务: %s -> %s (第 %d 次)", task.SrcPath, task.DstPath, task.Attempts+1)
+			if err := d.client.FSCopy(ctx, srcDir, dstDir, []string{srcName}); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				if alist.IsNotFound(err) {
+					d.logger.Infof("重试源已消失，任务完成（无待同步）: %s", task.SrcPath)
+					task.State = "succeeded"
+					task.LastError = ""
+					d.queue.Save(task)
+					d.RemoveTask(task.ID)
+					return
+				}
+				d.retryFailed(ctx, task, err)
+				return
+			}
+		}
+
 		// 取消检查：任务被 Web 取消（移出内存表）即视为手动停止——
 		// waitCopyDoneWith 内部会尽力服务端取消并清理残留，这里只退出不改状态
 		cancelCheck := func() bool { return !d.HasTask(task.ID) }
-		done, stopped := waitCopyDoneWith(ctx, d.client, d.logger, task.SyncConfigID, task.DstPath, fileName, wantSize, cancelCheck)
+		done, stopped := waitCopyDoneWith(ctx, d.client, d.logger, task.SyncConfigID, task.SrcPath, task.DstPath, fileName, wantSize, initialTaskID, cancelCheck)
 		if stopped {
 			d.logger.Infof("重试任务已被手动取消，停止跟踪: %s -> %s", task.SrcPath, task.DstPath)
 			return
 		}
+		if ctx.Err() != nil {
+			// 守护停止/热重载：等待被打断，不改状态不记失败
+			return
+		}
 		if done {
-			d.logger.Infof("重试同步任务完成: %s -> %s", task.SrcPath, task.DstPath)
-			// delete_src：成功后删源；删失败不改成功结论，只告警（源残留下轮自然跳过）
-			if task.DeleteSrc {
-				if err := d.client.FSRemove(ctx, dstDirFromPath(task.SrcPath), []string{fileNameFromPath(task.SrcPath)}); err != nil && !alist.IsNotFound(err) {
-					d.logger.Errorf("已复制但删除源 %s 失败: %v", task.SrcPath, err)
-				} else {
-					d.logger.Infof("已删除源: %s", task.SrcPath)
-				}
-			}
-			task.State = "succeeded"
-			task.LastError = ""
-			d.queue.Save(task)
-			d.RemoveTask(task.ID)
+			d.finishRetrySuccess(ctx, task)
 			return
 		}
 		d.retryFailed(ctx, task, fmt.Errorf("目标校验不通过"))
@@ -397,6 +465,23 @@ func (d *RetryDaemon) checkRetryTask(ctx context.Context, task *SyncTask) {
 	if err := d.queue.Save(task); err != nil {
 		d.logger.Errorf("保存任务状态失败 %s: %v", task.ID, err)
 	}
+}
+
+// finishRetrySuccess 直拷重试成功收尾：按需删源、置 succeeded、落库并从内存表移除。
+func (d *RetryDaemon) finishRetrySuccess(ctx context.Context, task *SyncTask) {
+	d.logger.Infof("重试同步任务完成: %s -> %s", task.SrcPath, task.DstPath)
+	// delete_src：成功后删源；删失败不改成功结论，只告警（源残留下轮自然跳过）
+	if task.DeleteSrc {
+		if err := d.client.FSRemove(ctx, dstDirFromPath(task.SrcPath), []string{fileNameFromPath(task.SrcPath)}); err != nil && !alist.IsNotFound(err) {
+			d.logger.Errorf("已复制但删除源 %s 失败: %v", task.SrcPath, err)
+		} else {
+			d.logger.Infof("已删除源: %s", task.SrcPath)
+		}
+	}
+	task.State = "succeeded"
+	task.LastError = ""
+	d.queue.Save(task)
+	d.RemoveTask(task.ID)
 }
 
 // retryFailed 直拷重试失败：清残留、计数、退避，超限进死信

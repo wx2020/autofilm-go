@@ -590,6 +590,17 @@ func (s *Store) ListAllSyncTasks() ([]*SyncTaskRow, error) {
 	return scanSyncTasks(rows)
 }
 
+// ListSyncTasksByConfigUID 列出某 AlistSync 配置的同步任务（多配置守护互不抢重试）
+func (s *Store) ListSyncTasksByConfigUID(configUID string) ([]*SyncTaskRow, error) {
+	rows, err := s.db.Query(`SELECT id, sync_config_id, config_uid, src_path, dst_path, state, alist_task_id, attempts, last_error, next_retry_at, delete_src, created_at, updated_at
+		FROM sync_tasks WHERE config_uid = ? ORDER BY created_at DESC`, configUID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanSyncTasks(rows)
+}
+
 func scanSyncTasks(rows *sql.Rows) ([]*SyncTaskRow, error) {
 	tasks := make([]*SyncTaskRow, 0)
 	for rows.Next() {

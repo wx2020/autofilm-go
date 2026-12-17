@@ -106,6 +106,29 @@ func (qm *QueueManager) LoadAll() ([]*SyncTask, error) {
 	return qm.fileLoadAll()
 }
 
+// LoadByConfigID 加载某配置的全部队列任务：DB 按 config_uid 过滤，文件按 SyncConfigID 过滤。
+// 守护启动恢复只加载本配置任务，避免多配置实例互相重试同一行。
+func (qm *QueueManager) LoadByConfigID(configID string) ([]*SyncTask, error) {
+	if store := storage.GlobalStore(); store != nil {
+		rows, err := store.ListSyncTasksByConfigUID(configID)
+		if err != nil {
+			return nil, err
+		}
+		return syncTaskRowsToTasks(rows), nil
+	}
+	tasks, err := qm.fileLoadAll()
+	if err != nil {
+		return nil, err
+	}
+	filtered := make([]*SyncTask, 0, len(tasks))
+	for _, t := range tasks {
+		if t.SyncConfigID == configID {
+			filtered = append(filtered, t)
+		}
+	}
+	return filtered, nil
+}
+
 // DeleteByConfigID 删除某配置的全部队列任务（enable/retry 关闭后的热重载清理）。
 // 返回删除的任务数；DB 与文件双路都清，避免守护重启时 loadPendingTasks 复活。
 func (qm *QueueManager) DeleteByConfigID(configID string) (int, error) {

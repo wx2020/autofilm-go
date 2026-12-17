@@ -138,7 +138,7 @@ func TestCancelDuringWaitCallsServerCancel(t *testing.T) {
 			removes++
 			w.Write([]byte(`{"code":200,"message":"ok","data":{}}`))
 		case "/api/admin/task/copy/undone":
-			w.Write([]byte(`{"code":200,"message":"ok","data":[{"id":"srv-1","name":"copy /src/a.mkv to /dst/a.mkv","state":"RUNNING","progress":30}]}`))
+			w.Write([]byte(`{"code":200,"message":"ok","data":[{"id":"srv-1","name":"copy [/src](/src/a.mkv) to [/dst](/dst/a.mkv)","state":"RUNNING","progress":30}]}`))
 		case "/api/admin/task/offline_download/cancel", "/api/admin/task/upload/cancel":
 			// 非本类型任务：按“不存在”返回（isNotFoundMessage 免重试）
 			w.Write([]byte(`{"code":404,"message":"task not found"}`))
@@ -158,7 +158,7 @@ func TestCancelDuringWaitCallsServerCancel(t *testing.T) {
 	logger := logrus.New()
 	logger.SetLevel(logrus.ErrorLevel)
 
-	done, stopped := waitCopyDoneWith(t.Context(), client, logger, "cfg-z", "/dst/a.mkv", "a.mkv", 100, func() bool { return true })
+	done, stopped := waitCopyDoneWith(t.Context(), client, logger, "cfg-z", "/src/a.mkv", "/dst/a.mkv", "a.mkv", 100, "", func() bool { return true })
 	if !stopped || done {
 		t.Fatalf("应返回手动停止结论，got done=%v stopped=%v", done, stopped)
 	}
@@ -185,7 +185,7 @@ func TestCancelDuringWaitServerCancelFailureIsNotError(t *testing.T) {
 		case "/api/fs/remove":
 			w.Write([]byte(`{"code":200,"message":"ok","data":{}}`))
 		case "/api/admin/task/copy/undone":
-			w.Write([]byte(`{"code":200,"message":"ok","data":[{"id":"srv-1","name":"copy /src/a.mkv to /dst/a.mkv","state":"RUNNING"}]}`))
+			w.Write([]byte(`{"code":200,"message":"ok","data":[{"id":"srv-1","name":"copy [/src](/src/a.mkv) to [/dst](/dst/a.mkv)","state":"RUNNING"}]}`))
 		default:
 			// 所有 cancel 端点全部按“不存在”失败（isNotFoundMessage 免退避重试）
 			w.Write([]byte(`{"code":404,"message":"task not found"}`))
@@ -200,7 +200,7 @@ func TestCancelDuringWaitServerCancelFailureIsNotError(t *testing.T) {
 	logger := logrus.New()
 	logger.SetLevel(logrus.ErrorLevel)
 
-	done, stopped := waitCopyDoneWith(t.Context(), client, logger, "cfg-z", "/dst/a.mkv", "a.mkv", 100, func() bool { return true })
+	done, stopped := waitCopyDoneWith(t.Context(), client, logger, "cfg-z", "/src/a.mkv", "/dst/a.mkv", "a.mkv", 100, "", func() bool { return true })
 	if !stopped || done {
 		t.Fatalf("服务端取消失败仍应返回停止结论，got done=%v stopped=%v", done, stopped)
 	}
@@ -262,7 +262,7 @@ func TestRunningQueueTaskCancelNoReEnqueue(t *testing.T) {
 	}
 
 	// 新守护（等价进程重启）恢复队列：canceled 不得复活
-	d2 := NewRetryDaemon(as.client, queue, &as.config.Retry, true, as.logger)
+	d2 := NewRetryDaemon(as.client, queue, as.config.ID, &as.config.Retry, true, as.logger)
 	t.Cleanup(d2.Stop)
 	d2.loadPendingTasks()
 	d2.activeMu.RLock()
@@ -310,7 +310,7 @@ func TestWaitContextCancelIsNotManualStop(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel() // 立即取消：应返回 (false,false)，与手动停止可区分
-	done, stopped := waitCopyDoneWith(ctx, client, logger, "cfg-z", "/dst/a.mkv", "a.mkv", 100, func() bool { return false })
+	done, stopped := waitCopyDoneWith(ctx, client, logger, "cfg-z", "/src/a.mkv", "/dst/a.mkv", "a.mkv", 100, "", func() bool { return false })
 	if done || stopped {
 		t.Fatalf("ctx 取消不应记为完成或手动停止，got done=%v stopped=%v", done, stopped)
 	}
