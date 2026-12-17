@@ -24,6 +24,11 @@ var copyPollInterval = 5 * time.Second
 // 可能根本不建任务）；退出只看三接口状态与 ctx 取消。
 const copyMissLimit = 12
 
+// speedHoldWindow 速度平滑窗口：某轮 progress 静止（字节数无增长，速度算出
+// 会是 0）时，距上次非 0 速度在该窗口内则沿用旧读数，超窗归零。
+// var 仅为测试可缩短；生产 30s。
+var speedHoldWindow = 30 * time.Second
+
 // syncPair 同步一对源目目录（同实例服务端直拷，不走离线下载）
 // 语义：按覆盖策略逐文件 FSCopy；完成与否看目标状态裁决。
 func (as *AlistSync) syncPair(ctx context.Context, pair PairConfig) error {
@@ -320,11 +325,34 @@ func waitCopyDoneWith(ctx context.Context, client *alist.AlistClient, logger *lo
 		return nil
 	}
 
-	// 速度：用目标大小差分估算（复用本就每轮一次的目标探测，不新增 API 调用）；
-	// 115 等驱动不报中间大小时速度为 0，以任务 progress 为准。
-	var lastSize int64 = -1
+	// 速度：服务端任务字节数差分（与 OpenList UI 同口径）。任务接口不回速度，
+	// UI 的速度就是前端拿 progress%×total_bytes 跨轮差分算的：
+	//   curBytes = progress/100 × total_bytes，speed = ΔcurBytes/Δt。
+	// 云驱动（115 等）复制进行中目标文件不可见，旧的目标大小差分在此场景
+	// 恒为 0（死路），已移除；destSize 探测仅保留给 checkDest 做完成校验。
+	// 平滑：progress 静止算出 0 时，距上次非 0 速度在 speedHoldWindow 内沿用
+	// 旧读数、超窗归零；total_bytes<=0 或 progress<=0（刚提交）跳过差分。
+	var lastBytes int64 = -1
 	var lastAt time.Time
 	var speedBps float64
+	var lastNonZeroAt time.Time
+	updateSpeed := func(progress float64, totalBytes int64) {
+		if totalBytes <= 0 || progress <= 0 {
+			return
+		}
+		curBytes := int64(progress / 100 * float64(totalBytes))
+		now := time.Now()
+		switch {
+		case lastBytes >= 0 && curBytes > lastBytes && now.After(lastAt):
+			if dt := now.Sub(lastAt).Seconds(); dt > 0 {
+				speedBps = float64(curBytes-lastBytes) / dt
+				lastNonZeroAt = now
+			}
+		case !lastNonZeroAt.IsZero() && now.Sub(lastNonZeroAt) > speedHoldWindow:
+			speedBps = 0 // progress 静止超窗：归零
+		}
+		lastBytes, lastAt = curBytes, now
+	}
 	reportProgress := func(p float64) {
 		SetCopyProgress(configID, fileName, p, speedBps)
 	}
@@ -344,15 +372,6 @@ func waitCopyDoneWith(ctx context.Context, client *alist.AlistClient, logger *lo
 		case <-ticker.C:
 			if stopped(taskID) {
 				return false, true
-			}
-			if size, ok := destSize(); ok {
-				now := time.Now()
-				if lastSize >= 0 && size > lastSize && now.After(lastAt) {
-					if dt := now.Sub(lastAt).Seconds(); dt > 0 {
-						speedBps = float64(size-lastSize) / dt
-					}
-				}
-				lastSize, lastAt = size, now
 			}
 			if checkDest() {
 				return true, false
@@ -377,6 +396,7 @@ func waitCopyDoneWith(ctx context.Context, client *alist.AlistClient, logger *lo
 					return checkDest(), false
 				}
 				logger.Debugf("复制进行中 %s：%.1f%%", dstPath, info.Progress)
+				updateSpeed(info.Progress, info.TotalBytes)
 				reportProgress(info.Progress)
 				continue
 			}
@@ -385,6 +405,9 @@ func waitCopyDoneWith(ctx context.Context, client *alist.AlistClient, logger *lo
 				taskID = task.ID
 				everBound = true
 				missCount = 0
+				// 绑定轮同样推进进度与速度（任务可能已跑了一段）
+				updateSpeed(task.Progress, task.TotalBytes)
+				reportProgress(task.Progress)
 				if !boundLogged {
 					logger.Debugf("复制 %s 绑定后台任务 %s (%s)", dstPath, task.ID, task.Name)
 					boundLogged = true
