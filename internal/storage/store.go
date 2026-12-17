@@ -328,7 +328,9 @@ func (s *Store) scanAlist2StrmConfig(rows *sql.Rows) (map[string]interface{}, er
 		maxWorkers, maxDownloaders, qpsLimit, connID                                  int
 		waitTime                                                                      float64
 		createdAt, updatedAt                                                          string
-		connName, url, username, password, token, publicURL                           string
+		connName, url, token, publicURL                                               string
+		// alist2strm 已移除用户名密码登录：legacy 连接行中的用户名密码直接丢弃
+		username, password string
 	)
 	err := rows.Scan(&id, &cfgID, &enable, &runOnStart, &connID,
 		&srcDir, &tgtDir, &flattenMode, &subtitle, &image, &nfo,
@@ -339,9 +341,10 @@ func (s *Store) scanAlist2StrmConfig(rows *sql.Rows) (map[string]interface{}, er
 	if err != nil {
 		return nil, err
 	}
+	_, _ = username, password
 	m := map[string]interface{}{
 		"id": cfgID, "enable": enable, "run_on_start": runOnStart,
-		"url": url, "username": username, "password": password, "token": token, "public_url": publicURL,
+		"url": url, "token": token, "public_url": publicURL,
 		"source_dir": srcDir, "target_dir": tgtDir, "flatten_mode": flattenMode,
 		"subtitle": subtitle, "image": image, "nfo": nfo, "mode": mode, "overwrite": overwrite,
 		"other_ext": otherExt, "max_workers": maxWorkers, "max_downloaders": maxDownloaders,
@@ -783,6 +786,7 @@ func (s *Store) ListRecentTaskRuns(limit int) ([]*TaskRun, error) {
 
 // ImportConfigMap 将 yaml 配置条目写入 DB（返回 connection_id）
 // 用于首次启动时从 config.yaml 导入
+// alist2strm 已移除用户名密码登录：导入时直接丢弃 username/password，只保留 token
 func (s *Store) ImportConfigMap(moduleType string, cfg map[string]interface{}) error {
 	url, _ := cfg["url"].(string)
 	username, _ := cfg["username"].(string)
@@ -790,6 +794,10 @@ func (s *Store) ImportConfigMap(moduleType string, cfg map[string]interface{}) e
 	token, _ := cfg["token"].(string)
 	publicURL, _ := cfg["public_url"].(string)
 	idField, _ := cfg["id"].(string)
+
+	if moduleType == "alist2strm" {
+		username, password = "", ""
+	}
 
 	connID, err := s.FindOrCreateConnection(idField, url, username, password, token, publicURL)
 	if err != nil {

@@ -56,8 +56,7 @@ func TestIterPathLightSkipsBadSubdir(t *testing.T) {
 	a2s, err := New(&Config{
 		ID:        "t-badsubdir",
 		URL:       srv.URL,
-		Username:  "u",
-		Password:  "p",
+		Token:     "test-token",
 		SourceDir: "/",
 		Mode:      "AlistPath",
 	})
@@ -95,7 +94,7 @@ func TestIterPathLightRootFailure(t *testing.T) {
 	defer srv.Close()
 
 	a2s, err := New(&Config{
-		ID: "t-rootfail", URL: srv.URL, Username: "u", Password: "p",
+		ID: "t-rootfail", URL: srv.URL, Token: "test-token",
 		SourceDir: "/", Mode: "AlistPath",
 	})
 	if err != nil {

@@ -767,8 +767,6 @@ func parseAlist2StrmConfig(m map[string]interface{}) (*alist2strm.Config, error)
 		Enable:         getEnable(m, "enable"),
 		RunOnStart:     getBool(m, "run_on_start"),
 		URL:            getString(m, "url"),
-		Username:       getString(m, "username"),
-		Password:       getString(m, "password"),
 		Token:          getString(m, "token"),
 		PublicURL:      getString(m, "public_url"),
 		SourceDir:      getString(m, "source_dir"),
@@ -808,6 +806,11 @@ func parseAlist2StrmConfig(m map[string]interface{}) (*alist2strm.Config, error)
 	}
 	if config.MaxDownloaders <= 0 {
 		config.MaxDownloaders = 5
+	}
+
+	// alist2strm 已移除用户名密码登录，仅支持 Token
+	if config.Token == "" {
+		return nil, fmt.Errorf("alist2strm[%s] 缺少 token：已移除用户名密码登录，请配置 token", config.ID)
 	}
 
 	return config, nil

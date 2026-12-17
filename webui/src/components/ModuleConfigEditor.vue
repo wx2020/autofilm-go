@@ -32,9 +32,9 @@
           <div class="row g-3">
             <Field label="服务器地址" class="col-md-6"><input v-model.trim="form.url" type="url" class="form-control" required placeholder="http://127.0.0.1:5244"></Field>
             <Field v-if="type === 'alist2strm'" label="公开访问地址" class="col-md-6"><input v-model.trim="form.public_url" class="form-control" placeholder="可选"></Field>
-            <Field label="用户名" class="col-md-4"><input v-model="form.username" class="form-control" autocomplete="username"></Field>
-            <Field label="密码" class="col-md-4"><input v-model="form.password" type="password" class="form-control" autocomplete="new-password"></Field>
-            <Field label="Token" class="col-md-4"><input v-model="form.token" type="password" class="form-control" autocomplete="new-password"></Field>
+            <Field v-if="type !== 'alist2strm'" label="用户名" class="col-md-4"><input v-model="form.username" class="form-control" autocomplete="username"></Field>
+            <Field v-if="type !== 'alist2strm'" label="密码" class="col-md-4"><input v-model="form.password" type="password" class="form-control" autocomplete="new-password"></Field>
+            <Field :label="type === 'alist2strm' ? 'Token（必填，仅支持 Token 登录）' : 'Token'" :class="type === 'alist2strm' ? 'col-md-12' : 'col-md-4'"><input v-model="form.token" type="password" class="form-control" autocomplete="new-password" :required="type === 'alist2strm'"></Field>
             <div class="col-12"><button type="button" class="btn btn-sm btn-outline-info" :disabled="testing" @click="testConnection"><i class="bi-plug me-1"></i>{{ testing ? '测试中…' : '测试连接' }}</button></div>
             <Field v-if="type === 'alistsync' || type === 'filemove'" label="QPS 限制（0=不限流）" class="col-md-4">
               <input v-model.number="form.qps_limit" type="number" min="0" class="form-control">

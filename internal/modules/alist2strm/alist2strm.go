@@ -18,14 +18,12 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-// Config Alist2Strm配置
+// Config Alist2Strm配置（仅支持 Token 认证，已移除用户名密码登录）
 type Config struct {
 	ID              string
 	Enable          bool // 是否启用此条目，缺省视为启用
 	RunOnStart      bool // 启动时立即执行一次，不等 cron，缺省视为不执行
 	URL             string
-	Username        string
-	Password        string
 	Token           string
 	PublicURL       string
 	SourceDir       string
@@ -71,9 +69,12 @@ type Alist2Strm struct {
 	cacheDir        string
 }
 
-// New 创建新的Alist2Strm实例
+// New 创建新的Alist2Strm实例（仅 Token 认证）
 func New(cfg *Config) (*Alist2Strm, error) {
-	client, err := alist.GetClient(cfg.URL, cfg.Username, cfg.Password, cfg.Token)
+	if cfg.Token == "" {
+		return nil, fmt.Errorf("alist2strm 已移除用户名密码登录，请配置 Token")
+	}
+	client, err := alist.GetClient(cfg.URL, "", "", cfg.Token)
 	if err != nil {
 		return nil, fmt.Errorf("创建Alist客户端失败: %w", err)
 	}

@@ -5,10 +5,19 @@ import "testing"
 func TestValidateModuleConfig(t *testing.T) {
 	valid := map[string]interface{}{
 		"id": "media-main", "cron": "0 0 * * * *", "url": "http://localhost:5244",
+		"token":      "test-token",
 		"source_dir": "/media", "target_dir": "C:/strm",
 	}
 	if err := validateModuleConfig("alist2strm", valid); err != nil {
 		t.Fatal(err)
+	}
+	// 缺少 token 应拒绝（已移除用户名密码登录）
+	noToken := map[string]interface{}{
+		"id": "media-main", "cron": "0 0 * * * *", "url": "http://localhost:5244",
+		"source_dir": "/media", "target_dir": "C:/strm",
+	}
+	if err := validateModuleConfig("alist2strm", noToken); err == nil {
+		t.Fatal("missing token accepted")
 	}
 	cases := []map[string]interface{}{
 		{"id": "bad id", "cron": "0 0 * * * *", "url": "http://localhost:5244", "source_dir": "/", "target_dir": "x"},

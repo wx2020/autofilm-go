@@ -19,7 +19,7 @@ import { useRunningPoll } from '../useRunningPoll.js'
 
 const modules = ref([])
 const { schedulePoll } = useRunningPoll(load, modules)
-const defaults = { id: 'alist-main', enable: true, run_on_start: false, url: 'http://127.0.0.1:5244', username: '', password: '', token: '', public_url: '', source_dir: '/', target_dir: '/media', flatten_mode: false, subtitle: true, image: false, nfo: false, mode: 'AlistURL', overwrite: false, sync_server: true, scan_mode: 'incremental', qps_limit: 10, max_workers: 50, max_downloaders: 5, wait_time: 0, cron: '0 0 */6 * * *' }
+const defaults = { id: 'alist-main', enable: true, run_on_start: false, url: 'http://127.0.0.1:5244', token: '', public_url: '', source_dir: '/', target_dir: '/media', flatten_mode: false, subtitle: true, image: false, nfo: false, mode: 'AlistURL', overwrite: false, sync_server: true, scan_mode: 'incremental', qps_limit: 10, max_workers: 50, max_downloaders: 5, wait_time: 0, cron: '0 0 */6 * * *' }
 
 async function load() {
   try {

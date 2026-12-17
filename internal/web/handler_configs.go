@@ -100,6 +100,10 @@ func validateModuleConfig(typ string, cfg map[string]interface{}) error {
 		if strings.TrimSpace(fmt.Sprint(cfg["target_dir"])) == "" {
 			return fmt.Errorf("target_dir 不能为空")
 		}
+		// alist2strm 已移除用户名密码登录，仅支持 Token
+		if v, ok := cfg["token"]; !ok || v == nil || strings.TrimSpace(fmt.Sprint(v)) == "" || fmt.Sprint(v) == "<nil>" {
+			return fmt.Errorf("alist2strm 仅支持 Token 登录，请填写 token")
+		}
 	}
 	if typ == "ani2alist" {
 		return pathRequired("target_dir")
