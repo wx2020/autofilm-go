@@ -15,19 +15,18 @@ import (
 // POST 200 仅几百微秒，真拷跑在后台 copy 任务里；同盘快拷才显得像同步），
 // 不能只等状态码，必须看服务端状态裁决：undone/done/info 三接口 + 目标校验。
 
-// copyPollInterval 状态轮询间隔（var 仅为测试可缩短；生产勿改）
-var copyPollInterval = 5 * time.Second
+// copyPollInterval 状态轮询间隔：与 OpenList 前端任务页（Tasks.tsx）的
+// 2s 刷新节拍对齐——速度显示语义（prevProgress/prevFetchTime 跨轮差分与
+// 无变化衰减）依赖采样周期，2s 才能与 OpenList 页面读数一比一。
+// var 仅为测试可缩短。
+var copyPollInterval = 2 * time.Second
 
 // copyMissLimit 已绑定任务连续消失上限：任务出现过、随后在 undone/done
 // 两表都找不到且目标未就绪，累计达限即判任务丢失（记错下轮重试）。
 // 这是“状态缺席计数”不是墙钟超时：从未出现过任务只管等（同盘快拷
 // 可能根本不建任务）；退出只看三接口状态与 ctx 取消。
-const copyMissLimit = 12
-
-// speedHoldWindow 速度平滑窗口：某轮 progress 静止（字节数无增长，速度算出
-// 会是 0）时，距上次非 0 速度在该窗口内则沿用旧读数，超窗归零。
-// var 仅为测试可缩短；生产 30s。
-var speedHoldWindow = 30 * time.Second
+// 按 2s 轮询折合约 60s（原 5s×12=60s，保持一致）。
+const copyMissLimit = 30
 
 // syncPair 同步一对源目目录（同实例服务端直拷，不走离线下载）
 // 语义：按覆盖策略逐文件 FSCopy；完成与否看目标状态裁决。
@@ -344,33 +343,49 @@ func waitCopyDoneWith(ctx context.Context, client *alist.AlistClient, logger *lo
 		return matchCopyTask(tasks, srcPath, dstPath, !done)
 	}
 
-	// 速度：服务端任务字节数差分（与 OpenList UI 同口径）。任务接口不回速度，
-	// UI 的速度就是前端拿 progress%×total_bytes 跨轮差分算的：
-	//   curBytes = progress/100 × total_bytes，speed = ΔcurBytes/Δt。
-	// 云驱动（115 等）复制进行中目标文件不可见，旧的目标大小差分在此场景
-	// 恒为 0（死路），已移除；destSize 探测仅保留给 checkDest 做完成校验。
-	// 平滑：progress 静止算出 0 时，距上次非 0 速度在 speedHoldWindow 内沿用
-	// 旧读数、超窗归零；total_bytes<=0 或 progress<=0（刚提交）跳过差分。
-	var lastBytes int64 = -1
-	var lastAt time.Time
+	// 速度：1:1 复刻 OpenList 前端任务页（Tasks.tsx refresh + Task.tsx 显示）。
+	// 任务接口（undone/info）11 个字段不含速度，OpenList 页面上的速度是前端
+	// 每 round（2s）拉取 progress/total_bytes 后差分算的：
+	//   - 每轮记录快照 (progress, curFetchTime=now)；
+	//   - progress 未变：curFetchTime 前进、prevProgress/prevFetchTime 保持不动
+	//     （读数随 elapsed 自然衰减，无 hold）；
+	//   - progress 变化：prevProgress/prevFetchTime = 上一轮快照，并重置读数；
+	//   - speed = (progress - prevProgress)/100 × totalBytes / (now - prevFetchTime)。
+	// 仅有一个快照（无 prev）、total_bytes<=0 或 progress<=0（刚提交）不出速度。
+	// 云驱动（WoPan 等）progress 按 8 MiB 整块跳变，点差分配合 2s 节拍给出与
+	// OpenList 页面一致的锯齿读数；destSize 探测仅保留给 checkDest 做完成校验。
+	var (
+		hasSnap bool
+		snapP   float64
+		snapT   time.Time
+		hasPrev bool
+		prevP   float64
+		prevT   time.Time
+	)
 	var speedBps float64
-	var lastNonZeroAt time.Time
 	updateSpeed := func(progress float64, totalBytes int64) {
 		if totalBytes <= 0 || progress <= 0 {
 			return
 		}
-		curBytes := int64(progress / 100 * float64(totalBytes))
 		now := time.Now()
-		switch {
-		case lastBytes >= 0 && curBytes > lastBytes && now.After(lastAt):
-			if dt := now.Sub(lastAt).Seconds(); dt > 0 {
-				speedBps = float64(curBytes-lastBytes) / dt
-				lastNonZeroAt = now
-			}
-		case !lastNonZeroAt.IsZero() && now.Sub(lastNonZeroAt) > speedHoldWindow:
-			speedBps = 0 // progress 静止超窗：归零
+		if !hasSnap {
+			snapP, snapT, hasSnap = progress, now, true
+			return
 		}
-		lastBytes, lastAt = curBytes, now
+		if progress == snapP {
+			snapT = now // curFetchTime 前进；prev 不动
+		} else {
+			prevP, prevT, hasPrev = snapP, snapT, true
+			snapP, snapT = progress, now
+		}
+		if hasPrev && now.After(prevT) {
+			if dt := now.Sub(prevT).Seconds(); dt > 0 {
+				speedBps = (progress - prevP) / 100 * float64(totalBytes) / dt
+				if speedBps < 0 {
+					speedBps = 0
+				}
+			}
+		}
 	}
 	reportProgress := func(p float64) {
 		SetCopyProgress(configID, fileName, p, speedBps)
