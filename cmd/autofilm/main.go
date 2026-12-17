@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -39,6 +40,10 @@ var dbStore *storage.Store
 func registerDaemon(configID string, d *alistsync.RetryDaemon) {
 	daemonsMu.Lock()
 	defer daemonsMu.Unlock()
+	// 同一配置换新实例（热重载/再次运行）前先停旧的，避免旧轮询协程残留
+	if old, ok := daemonTable[configID]; ok && old != d {
+		old.Stop()
+	}
 	daemonTable[configID] = d
 }
 
@@ -47,6 +52,35 @@ func stopAllDaemons() {
 	defer daemonsMu.Unlock()
 	for _, d := range daemonTable {
 		d.Stop()
+	}
+}
+
+// drainDisabledAlistSyncRetries 清理「enable 关闭或失败重试关闭」配置的重试队列。
+// enable 由 true 改 false（或 retry.enabled 关闭）并热重载后调用：队列任务被删除，
+// 配合 stopAllDaemons 停掉旧守护实例，已提交的重试任务即被终止、不再重排。
+func drainDisabledAlistSyncRetries() {
+	for _, s := range getAlistSyncList() {
+		id := getString(s, "id")
+		if id == "" {
+			continue
+		}
+		enable := getEnable(s, "enable")
+		retryEnabled := false
+		if retryRaw, ok := s["retry"].(map[string]interface{}); ok {
+			retryEnabled = getBool(retryRaw, "enabled")
+		}
+		if enable && retryEnabled {
+			continue
+		}
+		queue := alistsync.NewQueueManager(filepath.Join(core.GetSettings().GetConfigDir(), "sync_queue"), logger)
+		removed, err := queue.DeleteByConfigID(id)
+		if err != nil {
+			logger.Errorf("清理 AlistSync %s 重试队列失败: %v", id, err)
+			continue
+		}
+		if removed > 0 {
+			logger.Infof("AlistSync %s 已禁用重试（或整体停用），清理重试任务 %d 个", id, removed)
+		}
 	}
 }
 
@@ -268,6 +302,9 @@ func main() {
 		logger.Info("AlistSync任务添加完成")
 	}
 
+	// 启动即清理已停用/已关闭重试配置的历史队列任务，防止守护恢复执行它们
+	drainDisabledAlistSyncRetries()
+
 	// 启动调度器
 	scheduler.set(cronScheduler)
 	cronScheduler.Start()
@@ -283,6 +320,11 @@ func main() {
 				// 停止当前调度器并清空模块注册表
 				scheduler.stopActive()
 				web.GetModuleRegistry().Clear()
+
+				// 停掉旧 alistsync 守护实例并清理已停用/已关闭重试配置的队列任务：
+				// enable true→false 或 retry.enabled 关闭后，旧实例不再重排、已提交任务被清除
+				stopAllDaemons()
+				drainDisabledAlistSyncRetries()
 
 				// 重建 cron 调度器（热重载不触发 run_on_start，只在进程启动时触发一次）
 				newSched := newScheduler()
@@ -740,8 +782,9 @@ func parseAlistSyncConfig(m map[string]interface{}) (*alistsync.Config, error) {
 		}
 	}
 
-	// 解析 retry
+	// 解析 retry（enabled 为失败重试总开关，缺省视为关闭，向前兼容旧配置）
 	if retryRaw, ok := m["retry"].(map[string]interface{}); ok {
+		config.RetryEnabled = getBool(retryRaw, "enabled")
 		config.Retry = alistsync.RetryConfig{
 			MaxAttempts: getInt(retryRaw, "max_attempts"),
 			Backoff:     getString(retryRaw, "backoff"),
@@ -749,12 +792,14 @@ func parseAlistSyncConfig(m map[string]interface{}) (*alistsync.Config, error) {
 		}
 	}
 
-	// 默认值
-	if config.Retry.MaxAttempts <= 0 {
-		config.Retry.MaxAttempts = 10
-	}
-	if config.Retry.Backoff == "" {
-		config.Retry.Backoff = "expo"
+	// 默认值（仅在重试开启时生效；关闭时保持零值，运行时按关闭处理）
+	if config.RetryEnabled {
+		if config.Retry.MaxAttempts <= 0 {
+			config.Retry.MaxAttempts = 10
+		}
+		if config.Retry.Backoff == "" {
+			config.Retry.Backoff = "expo"
+		}
 	}
 
 	return config, nil

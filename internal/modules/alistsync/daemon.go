@@ -14,16 +14,17 @@ import (
 
 // RetryDaemon 守护重试协程
 type RetryDaemon struct {
-	client      *alist.AlistClient
-	queue       *QueueManager
-	config      *RetryConfig
-	logger      *logrus.Logger
-	stopCh      chan struct{}
-	startOnce   sync.Once
-	stopOnce    sync.Once
-	wg          sync.WaitGroup
-	activeTasks map[string]*SyncTask
-	activeMu    sync.RWMutex
+	client       *alist.AlistClient
+	queue        *QueueManager
+	config       *RetryConfig
+	retryEnabled bool
+	logger       *logrus.Logger
+	stopCh       chan struct{}
+	startOnce    sync.Once
+	stopOnce     sync.Once
+	wg           sync.WaitGroup
+	activeTasks  map[string]*SyncTask
+	activeMu     sync.RWMutex
 }
 
 // liveDaemons 存活守护协程表：Web 删除队列任务时需同步移出内存表，
@@ -46,15 +47,17 @@ func DropTaskFromDaemons(taskID string) {
 	}
 }
 
-// NewRetryDaemon 创建守护重试协程
-func NewRetryDaemon(client *alist.AlistClient, queue *QueueManager, config *RetryConfig, logger *logrus.Logger) *RetryDaemon {
+// NewRetryDaemon 创建守护重试协程。retryEnabled=false 时不重排失败任务
+// （热重载后由调用方负责清空该配置的队列任务）
+func NewRetryDaemon(client *alist.AlistClient, queue *QueueManager, config *RetryConfig, retryEnabled bool, logger *logrus.Logger) *RetryDaemon {
 	d := &RetryDaemon{
-		client:      client,
-		queue:       queue,
-		config:      config,
-		logger:      logger,
-		stopCh:      make(chan struct{}),
-		activeTasks: make(map[string]*SyncTask),
+		client:       client,
+		queue:        queue,
+		config:       config,
+		retryEnabled: retryEnabled,
+		logger:       logger,
+		stopCh:       make(chan struct{}),
+		activeTasks:  make(map[string]*SyncTask),
 	}
 	liveDaemonsMu.Lock()
 	liveDaemons[d] = struct{}{}
@@ -158,6 +161,10 @@ func (d *RetryDaemon) pollTasks(ctx context.Context) {
 		case "pending", "running":
 			d.checkPendingTask(ctx, task)
 		case "failed":
+			// 失败重试已关闭：不再重排（队列任务由热重载路径统一清理）
+			if !d.retryEnabled {
+				continue
+			}
 			d.checkRetryTask(ctx, task)
 		}
 	}
@@ -184,8 +191,12 @@ func (d *RetryDaemon) checkPendingTask(ctx context.Context, task *SyncTask) {
 			d.logger.Warnf("Alist 报告成功但目标文件不存在: %s, 错误: %v", task.DstPath, err)
 			task.Attempts++
 			task.LastError = fmt.Sprintf("目标文件验证失败: %v", err)
-			task.State = "failed"
-			task.NextRetryAt = d.calcNextRetry(task.Attempts)
+			if d.retryEnabled {
+				task.State = "failed"
+				task.NextRetryAt = d.calcNextRetry(task.Attempts)
+			} else {
+				task.State = "dead_letter"
+			}
 			if err := d.queue.Save(task); err != nil {
 				d.logger.Errorf("保存任务状态失败 %s: %v", task.ID, err)
 			}
@@ -204,9 +215,9 @@ func (d *RetryDaemon) checkPendingTask(ctx context.Context, task *SyncTask) {
 		if task.LastError == "" {
 			task.LastError = info.Status
 		}
-		if d.isMaxAttemptsExceeded(task) {
+		if d.isMaxAttemptsExceeded(task) || !d.retryEnabled {
 			task.State = "dead_letter"
-			d.logger.Warnf("同步任务超过最大重试次数: %s -> %s, 错误: %s",
+			d.logger.Warnf("同步任务失败不再重试: %s -> %s, 错误: %s",
 				task.SrcPath, task.DstPath, info.Status)
 		} else {
 			task.State = "failed"

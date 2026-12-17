@@ -201,7 +201,12 @@ func (as *AlistSync) afterCopied(ctx context.Context, pair PairConfig, srcFullPa
 }
 
 // enqueueFailed 失败任务入守护队列，按指数退避重试。
+// 失败重试开关关闭时直接不入队（不落盘、不进守护内存表），即完全不重试。
 func (as *AlistSync) enqueueFailed(ctx context.Context, pair PairConfig, srcFullPath, dstPath string, err error) {
+	if !as.config.RetryEnabled {
+		as.logger.Infof("失败重试已关闭，任务不入重试队列: %s (%v)", dstPath, err)
+		return
+	}
 	as.removePartial(ctx, dstPath)
 	task := &SyncTask{
 		ID:           dstPath,

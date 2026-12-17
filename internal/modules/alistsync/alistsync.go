@@ -27,23 +27,24 @@ type RetryConfig struct {
 
 // Config AlistSync 配置
 type Config struct {
-	ID         string
-	Enable     bool
-	RunOnStart bool
-	URL        string
-	Username   string
-	Password   string
-	Token      string
-	Pairs      []PairConfig
-	Retry      RetryConfig
-	WaitTime   float64
-	QPSLimit   int // 对 OpenList API 的限流（次/秒），0 表示不限流
-	MaxWorkers int // 同步 worker 数（并发复制数）；0 表示跟随后端 copy_task_threads_num
-	Cron       string
+	ID           string
+	Enable       bool
+	RunOnStart   bool
+	URL          string
+	Username     string
+	Password     string
+	Token        string
+	Pairs        []PairConfig
+	RetryEnabled bool // 失败重试总开关：关闭时失败任务不入重试队列（缺省视为关闭，向前兼容）
+	Retry        RetryConfig
+	WaitTime     float64
+	QPSLimit     int // 对 OpenList API 的限流（次/秒），0 表示不限流
+	MaxWorkers   int // 同步 worker 数（并发复制数）；0 表示跟随后端 copy_task_threads_num
+	Cron         string
 }
 
-// Alissync Alist 同步器
-type Alissync struct {
+// AlistSync Alist 同步器
+type AlistSync struct {
 	config *Config
 	client *alist.AlistClient
 	queue  *QueueManager
@@ -66,11 +67,13 @@ func New(cfg *Config) (*AlistSync, error) {
 	syncQueueDir := filepath.Join(settings.GetConfigDir(), "sync_queue")
 	queue := NewQueueManager(syncQueueDir, core.GetLogger())
 
-	if cfg.Retry.MaxAttempts <= 0 {
-		cfg.Retry.MaxAttempts = 10
-	}
-	if cfg.Retry.Backoff == "" {
-		cfg.Retry.Backoff = "expo"
+	if cfg.RetryEnabled {
+		if cfg.Retry.MaxAttempts <= 0 {
+			cfg.Retry.MaxAttempts = 10
+		}
+		if cfg.Retry.Backoff == "" {
+			cfg.Retry.Backoff = "expo"
+		}
 	}
 
 	as := &AlistSync{
@@ -80,7 +83,7 @@ func New(cfg *Config) (*AlistSync, error) {
 		logger: core.GetLogger(),
 	}
 
-	as.daemon = NewRetryDaemon(client, queue, &cfg.Retry, as.logger)
+	as.daemon = NewRetryDaemon(client, queue, &cfg.Retry, cfg.RetryEnabled, as.logger)
 
 	return as, nil
 }

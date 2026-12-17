@@ -116,6 +116,17 @@ func validateModuleConfig(typ string, cfg map[string]interface{}) error {
 			}
 		}
 	}
+	if typ == "alistsync" {
+		// 失败重试开关：关闭时忽略重试选项；开启时 max_attempts 至少为 1
+		retryRaw, _ := cfg["retry"].(map[string]interface{})
+		if getBoolJSON(retryRaw, "enabled") {
+			if retryRaw != nil {
+				if v := parseConfigInt64(retryRaw["max_attempts"]); v < 1 {
+					return fmt.Errorf("开启失败重试时最大尝试次数至少为 1")
+				}
+			}
+		}
+	}
 	if typ == "filemove" {
 		backendValue, backendSet := cfg["backend"]
 		backend := strings.ToLower(strings.TrimSpace(fmt.Sprint(backendValue)))
@@ -177,15 +188,33 @@ func parseConfigInt64(value interface{}) int64 {
 	case int:
 		return int64(v)
 	case int64:
-		return v
+		return int64(v)
 	case float64:
 		return int64(v)
+	case bool:
+		return 0
 	case string:
 		n, _ := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
 		return n
 	default:
 		return 0
 	}
+}
+
+// getBoolJSON 从 JSON 配置 map 读取布尔值（兼容 float64/string 形态）
+func getBoolJSON(m map[string]interface{}, key string) bool {
+	if m == nil {
+		return false
+	}
+	switch v := m[key].(type) {
+	case bool:
+		return v
+	case string:
+		return strings.EqualFold(strings.TrimSpace(v), "true") || v == "1"
+	case float64:
+		return v != 0
+	}
+	return false
 }
 
 func (s *Server) handleDeleteDbConfig(w http.ResponseWriter, r *http.Request) {

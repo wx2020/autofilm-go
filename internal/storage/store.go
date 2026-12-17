@@ -649,6 +649,15 @@ func (s *Store) DeleteSyncTaskByDstPath(dstPath string) error {
 	return err
 }
 
+// DeleteSyncTasksByConfigUID 删除某配置的全部同步任务（enable/retry 关闭后的清理），返回删除条数
+func (s *Store) DeleteSyncTasksByConfigUID(configUID string) (int64, error) {
+	res, err := s.db.Exec("DELETE FROM sync_tasks WHERE config_uid = ?", configUID)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // ==================== 任务运行记录 ====================
 
 // TaskRun 任务运行记录

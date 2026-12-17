@@ -77,7 +77,7 @@ func TestRunOnStartOnlyFiresAtStartup(t *testing.T) {
 	store := setupMainTestStore(t)
 	cfg := map[string]interface{}{
 		"id": "ros-task", "enable": true, "run_on_start": true,
-		"url": srv.URL, "username": "u", "password": "p",
+		"url": srv.URL, "token": "test-token",
 		"source_dir": "/", "target_dir": t.TempDir(),
 		"cron": "0 0 * * * *",
 	}
@@ -110,4 +110,35 @@ func TestRunOnStartOnlyFiresAtStartup(t *testing.T) {
 
 	web.GetModuleRegistry().Unregister(web.ModuleAlist2Strm, "ros-task")
 	web.GetModuleRegistry().ReleaseRun(web.ModuleAlist2Strm, "ros-task")
+}
+
+// TestParseAlistSyncRetryEnabled 失败重试开关解析：缺省/旧配置视为关闭；
+// enabled=true 开启并套用 max_attempts/backoff 默认值
+func TestParseAlistSyncRetryEnabled(t *testing.T) {
+	legacy := map[string]interface{}{
+		"id": "legacy", "enable": true, "cron": "0 0 * * * *",
+		"retry": map[string]interface{}{"max_attempts": float64(5), "backoff": "expo"},
+	}
+	cfg, err := parseAlistSyncConfig(legacy)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if cfg.RetryEnabled {
+		t.Fatal("旧配置缺少 retry.enabled 应视为关闭")
+	}
+
+	on := map[string]interface{}{
+		"id": "on", "enable": true, "cron": "0 0 * * * *",
+		"retry": map[string]interface{}{"enabled": true},
+	}
+	cfg, err = parseAlistSyncConfig(on)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if !cfg.RetryEnabled {
+		t.Fatal("retry.enabled=true 应开启")
+	}
+	if cfg.Retry.MaxAttempts != 10 || cfg.Retry.Backoff != "expo" {
+		t.Fatalf("开启时应套用默认值，got %+v", cfg.Retry)
+	}
 }

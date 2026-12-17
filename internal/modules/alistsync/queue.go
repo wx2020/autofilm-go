@@ -106,6 +106,29 @@ func (qm *QueueManager) LoadAll() ([]*SyncTask, error) {
 	return qm.fileLoadAll()
 }
 
+// DeleteByConfigID 删除某配置的全部队列任务（enable/retry 关闭后的热重载清理）。
+// 返回删除的任务数；DB 与文件双路都清，避免守护重启时 loadPendingTasks 复活。
+func (qm *QueueManager) DeleteByConfigID(configID string) (int, error) {
+	if store := storage.GlobalStore(); store != nil {
+		n, err := store.DeleteSyncTasksByConfigUID(configID)
+		return int(n), err
+	}
+	tasks, err := qm.fileLoadAll()
+	if err != nil {
+		return 0, err
+	}
+	removed := 0
+	for _, t := range tasks {
+		if t.SyncConfigID != configID {
+			continue
+		}
+		if err := qm.fileDelete(t.ID); err == nil {
+			removed++
+		}
+	}
+	return removed, nil
+}
+
 // LoadByState 加载指定状态的任务
 func (qm *QueueManager) LoadByState(state string) ([]*SyncTask, error) {
 	if store := storage.GlobalStore(); store != nil {
