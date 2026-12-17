@@ -9,8 +9,8 @@
       <div v-for="a in active" :key="a.config_id + a.file" class="card mb-2">
         <div class="card-body py-2">
           <div class="d-flex justify-content-between small mb-1">
-            <span class="font-monospace text-truncate" style="max-width:70%">{{ a.file }}</span>
-            <span class="text-muted">{{ a.config_id }} · {{ Math.floor(a.progress) }}%</span>
+            <span class="font-monospace text-truncate" style="max-width:60%">{{ a.file }}</span>
+            <span class="text-muted">{{ a.config_id }} · {{ Math.floor(a.progress) }}% · {{ fmtSpeed(a.speed_bps) }}</span>
           </div>
           <div class="progress" style="height: 8px">
             <div class="progress-bar progress-bar-striped progress-bar-animated" :style="{ width: Math.min(100, Math.max(0, a.progress)) + '%' }"></div>
@@ -119,6 +119,14 @@ async function removeTask(t) {
     alert(d.error || '删除失败')
   }
   load()
+}
+
+function fmtSpeed(bps) {
+  if (!bps || bps <= 0) return '-'
+  const units = ['B/s', 'KB/s', 'MB/s', 'GB/s']
+  let v = bps, i = 0
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++ }
+  return `${v.toFixed(v >= 100 ? 0 : 1)} ${units[i]}`
 }
 
 async function loadActive() {

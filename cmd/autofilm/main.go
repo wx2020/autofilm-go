@@ -333,7 +333,7 @@ func getAni2AlistList() []map[string]interface{} {
 	return getModuleConfigs("ani2alist")
 }
 
-func getAlisyncList() []map[string]interface{} {
+func getAlistSyncList() []map[string]interface{} {
 	return getModuleConfigs("alistsync")
 }
 
@@ -551,7 +551,7 @@ func addLibraryPosterJobs(c *cron.Cron, fireRunOnStart bool) error {
 // addAlistSyncJobs 添加AlistSync定时任务
 // fireRunOnStart 为 true 时才会触发 run_on_start 任务：进程启动传 true，配置热重载传 false
 func addAlistSyncJobs(c *cron.Cron, fireRunOnStart bool) error {
-	list := getAlisyncList()
+	list := getAlistSyncList()
 
 	if len(list) == 0 {
 		logger := core.GetLogger()

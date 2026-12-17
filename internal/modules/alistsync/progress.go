@@ -1,6 +1,7 @@
 package alistsync
 
 import (
+	"sort"
 	"sync"
 	"time"
 )
@@ -10,6 +11,8 @@ type CopyProgress struct {
 	ConfigID  string    `json:"config_id"`
 	File      string    `json:"file"`
 	Progress  float64   `json:"progress"`
+	SpeedBps  float64   `json:"speed_bps"`
+	StartedAt time.Time `json:"started_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
@@ -25,15 +28,25 @@ func progressKey(configID, file string) string {
 	return configID + "\x00" + file
 }
 
-// SetCopyProgress 上报进度
-func SetCopyProgress(configID, file string, progress float64) {
+// SetCopyProgress 上报进度与速度；StartedAt 只在首次记录（任务启动顺序），后续更新保留
+func SetCopyProgress(configID, file string, progress, speedBps float64) {
 	progressMu.Lock()
 	defer progressMu.Unlock()
-	progressMap[progressKey(configID, file)] = &CopyProgress{
+	key := progressKey(configID, file)
+	now := time.Now()
+	if p, ok := progressMap[key]; ok {
+		p.Progress = progress
+		p.SpeedBps = speedBps
+		p.UpdatedAt = now
+		return
+	}
+	progressMap[key] = &CopyProgress{
 		ConfigID:  configID,
 		File:      file,
 		Progress:  progress,
-		UpdatedAt: time.Now(),
+		SpeedBps:  speedBps,
+		StartedAt: now,
+		UpdatedAt: now,
 	}
 }
 
@@ -44,7 +57,8 @@ func ClearCopyProgress(configID, file string) {
 	delete(progressMap, progressKey(configID, file))
 }
 
-// ListCopyProgress 列出未过期的实时进度
+// ListCopyProgress 列出未过期的实时进度，按任务启动顺序（StartedAt）排序，
+// 前端刷新不再来回跳转
 func ListCopyProgress() []CopyProgress {
 	progressMu.Lock()
 	defer progressMu.Unlock()
@@ -57,5 +71,11 @@ func ListCopyProgress() []CopyProgress {
 		}
 		out = append(out, *p)
 	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].StartedAt.Equal(out[j].StartedAt) {
+			return out[i].File < out[j].File
+		}
+		return out[i].StartedAt.Before(out[j].StartedAt)
+	})
 	return out
 }

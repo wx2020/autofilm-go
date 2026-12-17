@@ -291,9 +291,9 @@ func (s *Store) ListAlist2StrmConfigs() ([]map[string]interface{}, error) {
 	return s.listConfigs("alist2strm_configs", s.scanAlist2StrmConfig)
 }
 
-// ListAlisyncConfigs 从 DB 读取所有 Alisync 配置
-func (s *Store) ListAlisyncConfigs() ([]map[string]interface{}, error) {
-	return s.listConfigs("alisync_configs", s.scanAlisyncConfig)
+// ListAlistSyncConfigs 从 DB 读取所有 AlistSync 配置（底层表 alisync_configs 为历史遗留命名，保持兼容）
+func (s *Store) ListAlistSyncConfigs() ([]map[string]interface{}, error) {
+	return s.listConfigs("alisync_configs", s.scanAlistSyncConfig)
 }
 
 // ListAni2AlistConfigs 从 DB 读取所有 Ani2Alist 配置
@@ -361,7 +361,7 @@ func (s *Store) scanAlist2StrmConfig(rows *sql.Rows) (map[string]interface{}, er
 	return m, nil
 }
 
-func (s *Store) scanAlisyncConfig(rows *sql.Rows) (map[string]interface{}, error) {
+func (s *Store) scanAlistSyncConfig(rows *sql.Rows) (map[string]interface{}, error) {
 	var (
 		id, cfgID, pairsJSON, retryJSON, cron    string
 		enable, runOnStart                       bool
@@ -809,8 +809,8 @@ func (s *Store) ImportConfigMap(moduleType string, cfg map[string]interface{}) e
 		return s.importAlist2Strm(cfg, connID)
 	case "ani2alist":
 		return s.importAni2Alist(cfg, connID)
-	case "alistsync", "alissync":
-		return s.importAlissync(cfg, connID)
+	case "alistsync", "alissync": // "alissync" 为历史拼写，兼容旧备份/旧配置
+		return s.importAlistSync(cfg, connID)
 	}
 	return nil
 }
@@ -849,7 +849,7 @@ func (s *Store) importAni2Alist(cfg map[string]interface{}, connID int64) error 
 	return err
 }
 
-func (s *Store) importAlissync(cfg map[string]interface{}, connID int64) error {
+func (s *Store) importAlistSync(cfg map[string]interface{}, connID int64) error {
 	pairs, _ := json.Marshal(cfg["pairs"])
 	retry, _ := json.Marshal(cfg["retry"])
 

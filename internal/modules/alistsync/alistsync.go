@@ -25,7 +25,7 @@ type RetryConfig struct {
 	Jitter      float64 `yaml:"jitter"`
 }
 
-// Config Alissync 配置
+// Config AlistSync 配置
 type Config struct {
 	ID         string
 	Enable     bool
@@ -51,8 +51,8 @@ type Alissync struct {
 	logger *logrus.Logger
 }
 
-// New 创建 Alissync 实例
-func New(cfg *Config) (*Alissync, error) {
+// New 创建 AlistSync 实例
+func New(cfg *Config) (*AlistSync, error) {
 	client, err := alist.GetClient(cfg.URL, cfg.Username, cfg.Password, cfg.Token)
 	if err != nil {
 		return nil, fmt.Errorf("创建Alist客户端失败: %w", err)
@@ -73,7 +73,7 @@ func New(cfg *Config) (*Alissync, error) {
 		cfg.Retry.Backoff = "expo"
 	}
 
-	as := &Alissync{
+	as := &AlistSync{
 		config: cfg,
 		client: client,
 		queue:  queue,
@@ -90,7 +90,7 @@ const fallbackWorkers = 3
 
 // resolveWorkers 确定同步 worker 数：显式配置优先，否则跟随后端
 // copy_task_threads_num，后端不可读（无管理员权限等）回退默认值。
-func (as *Alissync) resolveWorkers(ctx context.Context) int {
+func (as *AlistSync) resolveWorkers(ctx context.Context) int {
 	if as.config.MaxWorkers > 0 {
 		return as.config.MaxWorkers
 	}
@@ -106,8 +106,8 @@ func (as *Alissync) resolveWorkers(ctx context.Context) int {
 }
 
 // Run 执行同步（服务端直拷，同步完成即真实落盘，不再提交离线任务）
-func (as *Alissync) Run(ctx context.Context) error {
-	as.logger.Infof("开始 Alissync 同步: %s", as.config.ID)
+func (as *AlistSync) Run(ctx context.Context) error {
+	as.logger.Infof("开始 AlistSync 同步: %s", as.config.ID)
 
 	// 启动守护重试协程（幂等）：worker 失败的任务入队后由它按退避重试
 	as.daemon.Start(ctx)
@@ -123,11 +123,11 @@ func (as *Alissync) Run(ctx context.Context) error {
 		}
 	}
 
-	as.logger.Infof("Alissync 同步完成: %s", as.config.ID)
+	as.logger.Infof("AlistSync 同步完成: %s", as.config.ID)
 	return nil
 }
 
 // Daemon 返回守护协程（供外部调用 Start/Stop）
-func (as *Alissync) Daemon() *RetryDaemon {
+func (as *AlistSync) Daemon() *RetryDaemon {
 	return as.daemon
 }

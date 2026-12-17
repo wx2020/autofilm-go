@@ -331,7 +331,7 @@ func (s *Store) ImportBackup(b *Backup) error {
 	var encrypted []encryptedConfig
 
 	for typ, configs := range b.ModuleConfigs {
-		if typ == "alissync" {
+		if typ == "alissync" { // 历史拼写，兼容旧备份
 			typ = "alistsync"
 		}
 		if !isBackupModuleType(typ) {

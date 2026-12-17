@@ -26,7 +26,7 @@ const copyMissLimit = 12
 
 // syncPair 同步一对源目目录（同实例服务端直拷，不走离线下载）
 // 语义：按覆盖策略逐文件 FSCopy；完成与否看目标状态裁决。
-func (as *Alissync) syncPair(ctx context.Context, pair PairConfig) error {
+func (as *AlistSync) syncPair(ctx context.Context, pair PairConfig) error {
 	as.logger.Infof("开始同步: %s -> %s", pair.Src, pair.Dst)
 
 	waitTime := time.Duration(as.config.WaitTime) * time.Second
@@ -143,7 +143,7 @@ dispatch:
 
 // copyOne 单文件复制（单次提交 + 状态裁决），返回 (成功, 跳过, 失败错误)。
 // 源消失记跳过；失败不重试——由调用方入守护队列按退避重试。
-func (as *Alissync) copyOne(ctx context.Context, pair PairConfig, f alist.AlistPath) (bool, bool, error) {
+func (as *AlistSync) copyOne(ctx context.Context, pair PairConfig, f alist.AlistPath) (bool, bool, error) {
 	dstPath := replacePrefix(f.FullPath, pair.Src, pair.Dst)
 	srcDir := dstDirFromPath(f.FullPath)
 	srcName := fileNameFromPath(f.FullPath)
@@ -152,7 +152,7 @@ func (as *Alissync) copyOne(ctx context.Context, pair PairConfig, f alist.AlistP
 	fileName := fileNameFromPath(f.FullPath)
 
 	// 前端进度条：提交即 0%，完成/失败/跳过清掉（defer 兜底崩溃残留由 TTL 清理）
-	SetCopyProgress(as.config.ID, fileName, 0)
+	SetCopyProgress(as.config.ID, fileName, 0, 0)
 	defer ClearCopyProgress(as.config.ID, fileName)
 
 	// 目标已存在且策略允许覆盖时，先删旧目标，避免服务端撞名自动改名
@@ -186,7 +186,7 @@ func (as *Alissync) copyOne(ctx context.Context, pair PairConfig, f alist.AlistP
 
 // afterCopied 复制成功后收尾：delete_src 开启则删源。
 // 删源失败记错（源残留，下轮按覆盖策略自然跳过，不丢数据）。
-func (as *Alissync) afterCopied(ctx context.Context, pair PairConfig, srcFullPath, dstPath string) (bool, bool, error) {
+func (as *AlistSync) afterCopied(ctx context.Context, pair PairConfig, srcFullPath, dstPath string) (bool, bool, error) {
 	if !pair.DeleteSrc {
 		return true, false, nil
 	}
@@ -200,8 +200,8 @@ func (as *Alissync) afterCopied(ctx context.Context, pair PairConfig, srcFullPat
 	return true, false, nil
 }
 
-// enqueueFailed 失败任务入守护队列，按指数退避重试
-func (as *Alissync) enqueueFailed(ctx context.Context, pair PairConfig, srcFullPath, dstPath string, err error) {
+// enqueueFailed 失败任务入守护队列，按指数退避重试。
+func (as *AlistSync) enqueueFailed(ctx context.Context, pair PairConfig, srcFullPath, dstPath string, err error) {
 	as.removePartial(ctx, dstPath)
 	task := &SyncTask{
 		ID:           dstPath,
@@ -230,19 +230,27 @@ func (as *Alissync) enqueueFailed(ctx context.Context, pair PairConfig, srcFullP
 //   - info 终态失败 → 失败；终态成功 → 验目标；info 404（任务被清）→ 回列表重绑；
 //   - 任务出现过、随后两表皆无且目标未就绪，连续达 copyMissLimit 轮 → 判丢失；
 //   - 从未见过任务只管等（快拷可能不建任务）；退出只看三接口与 ctx 取消。
-func (as *Alissync) waitCopyDone(ctx context.Context, dstPath, fileName string, wantSize int64) bool {
+func (as *AlistSync) waitCopyDone(ctx context.Context, dstPath, fileName string, wantSize int64) bool {
 	return waitCopyDoneWith(ctx, as.client, as.logger, as.config.ID, dstPath, fileName, wantSize)
 }
 
 // waitCopyDoneWith 等复制完成（独立函数，daemon 重试与 worker 共用）：
 // 只看 undone/done/info 三接口与目标状态，不设墙钟超时，详见方法注释。
 func waitCopyDoneWith(ctx context.Context, client *alist.AlistClient, logger *logrus.Logger, configID, dstPath, fileName string, wantSize int64) bool {
-	checkDest := func() bool {
+	// destSize 取目标当前大小；ok=false 表示不存在或探测失败
+	destSize := func() (int64, bool) {
 		existing, err := client.FSGetNoRetry(ctx, dstPath)
 		if err != nil || existing == nil {
+			return 0, false
+		}
+		return existing.Size, true
+	}
+	checkDest := func() bool {
+		size, ok := destSize()
+		if !ok {
 			return false
 		}
-		if wantSize > 0 && existing.Size != wantSize {
+		if wantSize > 0 && size != wantSize {
 			return false
 		}
 		return true
@@ -264,8 +272,13 @@ func waitCopyDoneWith(ctx context.Context, client *alist.AlistClient, logger *lo
 		return nil
 	}
 
+	// 速度：用目标大小差分估算（复用本就每轮一次的目标探测，不新增 API 调用）；
+	// 115 等驱动不报中间大小时速度为 0，以任务 progress 为准。
+	var lastSize int64 = -1
+	var lastAt time.Time
+	var speedBps float64
 	reportProgress := func(p float64) {
-		SetCopyProgress(configID, fileName, p)
+		SetCopyProgress(configID, fileName, p, speedBps)
 	}
 	reportProgress(0)
 
@@ -278,6 +291,15 @@ func waitCopyDoneWith(ctx context.Context, client *alist.AlistClient, logger *lo
 		case <-ctx.Done():
 			return false
 		case <-ticker.C:
+			if size, ok := destSize(); ok {
+				now := time.Now()
+				if lastSize >= 0 && size > lastSize && now.After(lastAt) {
+					if dt := now.Sub(lastAt).Seconds(); dt > 0 {
+						speedBps = float64(size-lastSize) / dt
+					}
+				}
+				lastSize, lastAt = size, now
+			}
 			if checkDest() {
 				return true
 			}
@@ -343,7 +365,7 @@ func waitCopyDoneWith(ctx context.Context, client *alist.AlistClient, logger *lo
 // removePartial 清理失败复制可能留下的半截目标文件（尽力而为，失败只告警）。
 // 安全前提：走到等待的复制，其目标要么本就不存在，要么覆盖前已删旧文件，
 // 因此现存目标只可能是本次残留；清掉后 never/if_newer 下轮才能重新触发复制。
-func (as *Alissync) removePartial(ctx context.Context, dstPath string) {
+func (as *AlistSync) removePartial(ctx context.Context, dstPath string) {
 	removePartialWith(ctx, as.client, as.logger, dstPath)
 }
 
@@ -358,7 +380,7 @@ func removePartialWith(ctx context.Context, client *alist.AlistClient, logger *l
 }
 
 // listRecursive 递归列出目录下所有文件
-func (as *Alissync) listRecursive(ctx context.Context, dirPath string, waitTime time.Duration) ([]alist.AlistPath, error) {
+func (as *AlistSync) listRecursive(ctx context.Context, dirPath string, waitTime time.Duration) ([]alist.AlistPath, error) {
 	var result []alist.AlistPath
 	if err := as.listRecursiveInner(ctx, dirPath, waitTime, &result); err != nil {
 		return nil, err
@@ -366,7 +388,7 @@ func (as *Alissync) listRecursive(ctx context.Context, dirPath string, waitTime 
 	return result, nil
 }
 
-func (as *Alissync) listRecursiveInner(ctx context.Context, dirPath string, waitTime time.Duration, result *[]alist.AlistPath) error {
+func (as *AlistSync) listRecursiveInner(ctx context.Context, dirPath string, waitTime time.Duration, result *[]alist.AlistPath) error {
 	paths, err := as.client.FSListLight(ctx, dirPath)
 	if err != nil {
 		return err
