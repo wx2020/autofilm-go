@@ -110,6 +110,10 @@ func (as *AlistSync) resolveWorkers(ctx context.Context) int {
 
 // Run 执行同步（服务端直拷，同步完成即真实落盘，不再提交离线任务）
 func (as *AlistSync) Run(ctx context.Context) error {
+	// 新一轮开始：清掉上轮残留的配置级停止标记——停止只作用于当轮，
+	// 不影响下个排期/手动触发的同步
+	ClearConfigCancelAll(as.config.ID)
+
 	as.logger.Infof("开始 AlistSync 同步: %s", as.config.ID)
 
 	// 启动守护重试协程（幂等）：worker 失败的任务入队后由它按退避重试

@@ -61,6 +61,8 @@ func (s *Server) newRouter() http.Handler {
 			r.Post("/modules/{type}/{id}/run", s.handleRunModule)
 			r.Post("/modules/{type}/{id}/toggle", s.handleToggleModule)
 			r.Post("/sync/queue/retry/{tid}", s.handleRetrySyncTask)
+			r.Post("/sync/queue/cancel/{tid}", s.handleCancelSyncTask)
+			r.Post("/sync/cancel", s.handleSyncCancel)
 			r.Delete("/sync/queue/{tid}", s.handleDeleteSyncTask)
 			r.Post("/alerts/{id}/ack", s.handleAcknowledgeAlert)
 			r.Post("/alerts/ack-all", s.handleAcknowledgeAllAlerts)

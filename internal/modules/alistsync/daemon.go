@@ -47,6 +47,20 @@ func DropTaskFromDaemons(taskID string) {
 	}
 }
 
+// CancelTaskFromDaemons Web 取消队列任务时调用：所有存活守护协程移除任务
+// （不再重排，防下轮 poll 写活），并尽力取消服务端任务（AlistTaskID 非空时）。
+func CancelTaskFromDaemons(taskID, alistTaskID string) {
+	liveDaemonsMu.Lock()
+	daemons := make([]*RetryDaemon, 0, len(liveDaemons))
+	for d := range liveDaemons {
+		daemons = append(daemons, d)
+	}
+	liveDaemonsMu.Unlock()
+	for _, d := range daemons {
+		d.CancelTask(taskID, alistTaskID)
+	}
+}
+
 // NewRetryDaemon 创建守护重试协程。retryEnabled=false 时不重排失败任务
 // （热重载后由调用方负责清空该配置的队列任务）
 func NewRetryDaemon(client *alist.AlistClient, queue *QueueManager, config *RetryConfig, retryEnabled bool, logger *logrus.Logger) *RetryDaemon {
@@ -98,6 +112,32 @@ func (d *RetryDaemon) RemoveTask(taskID string) {
 	delete(d.activeTasks, taskID)
 }
 
+// HasTask 查询任务是否仍在守护内存表（外部核对取消是否生效）
+func (d *RetryDaemon) HasTask(taskID string) bool {
+	d.activeMu.RLock()
+	defer d.activeMu.RUnlock()
+	_, ok := d.activeTasks[taskID]
+	return ok
+}
+
+// CancelTask 取消任务：移出内存表（pollTasks 不再看到、不重排）；仅当本守护
+// 确实在跟踪该任务时尽力请求服务端取消（AlistTaskID 非空），失败仅记日志——
+// 本地结论已由调用方落库为 canceled，服务端即使继续跑完也只影响其自身任务表。
+func (d *RetryDaemon) CancelTask(taskID, alistTaskID string) {
+	tracked := d.HasTask(taskID)
+	d.RemoveTask(taskID)
+	if !tracked || alistTaskID == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := d.client.TaskCancel(ctx, alistTaskID); err != nil {
+		d.logger.Warnf("取消服务端任务 %s 失败（忽略）: %v", alistTaskID, err)
+		return
+	}
+	d.logger.Infof("已请求服务端取消任务 %s（%s）", alistTaskID, taskID)
+}
+
 func (d *RetryDaemon) loop(ctx context.Context) {
 	defer d.wg.Done()
 
@@ -131,7 +171,8 @@ func (d *RetryDaemon) loadPendingTasks() {
 
 	d.activeMu.Lock()
 	for _, task := range tasks {
-		if task.State == "succeeded" {
+		// succeeded 终态无需恢复；canceled 是手动停止结论，恢复会被守护复活
+		if task.State == "succeeded" || task.State == "canceled" {
 			continue
 		}
 		d.activeTasks[task.ID] = task
@@ -166,11 +207,18 @@ func (d *RetryDaemon) pollTasks(ctx context.Context) {
 				continue
 			}
 			d.checkRetryTask(ctx, task)
+		case "canceled":
+			// 手动停止：不重排不跟踪（内存表本应已清，此处兜底防御）
+			continue
 		}
 	}
 }
 
 func (d *RetryDaemon) checkPendingTask(ctx context.Context, task *SyncTask) {
+	// Web 取消会在轮询快照之后移出内存表：已被取消的任务不再改写其状态
+	if !d.HasTask(task.ID) {
+		return
+	}
 	if task.AlistTaskID == "" {
 		return
 	}
@@ -232,6 +280,10 @@ func (d *RetryDaemon) checkPendingTask(ctx context.Context, task *SyncTask) {
 }
 
 func (d *RetryDaemon) checkRetryTask(ctx context.Context, task *SyncTask) {
+	// Web 取消会在轮询快照之后移出内存表：已被取消的任务不再改写其状态
+	if !d.HasTask(task.ID) {
+		return
+	}
 	if time.Now().Before(task.NextRetryAt) {
 		return
 	}
@@ -260,7 +312,15 @@ func (d *RetryDaemon) checkRetryTask(ctx context.Context, task *SyncTask) {
 		if src, err := d.client.FSGetNoRetry(ctx, task.SrcPath); err == nil && src != nil {
 			wantSize = src.Size
 		}
-		if waitCopyDoneWith(ctx, d.client, d.logger, task.SyncConfigID, task.DstPath, fileName, wantSize) {
+		// 取消检查：任务被 Web 取消（移出内存表）即视为手动停止——
+		// waitCopyDoneWith 内部会尽力服务端取消并清理残留，这里只退出不改状态
+		cancelCheck := func() bool { return !d.HasTask(task.ID) }
+		done, stopped := waitCopyDoneWith(ctx, d.client, d.logger, task.SyncConfigID, task.DstPath, fileName, wantSize, cancelCheck)
+		if stopped {
+			d.logger.Infof("重试任务已被手动取消，停止跟踪: %s -> %s", task.SrcPath, task.DstPath)
+			return
+		}
+		if done {
 			d.logger.Infof("重试同步任务完成: %s -> %s", task.SrcPath, task.DstPath)
 			// delete_src：成功后删源；删失败不改成功结论，只告警（源残留下轮自然跳过）
 			if task.DeleteSrc {

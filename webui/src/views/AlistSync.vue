@@ -6,11 +6,23 @@
     </div>
     <ModuleConfigEditor type="alistsync" :defaults="defaults" @changed="load" />
     <div v-if="active.length" class="mb-3">
+      <div class="d-flex flex-wrap gap-2 mb-2">
+        <button v-for="cid in activeConfigs" :key="'stop-all-' + cid" class="btn btn-sm btn-outline-danger"
+                @click="stopConfigAll(cid)">
+          <i class="bi-stop-circle"></i> 停止 {{ cid }} 全部
+        </button>
+      </div>
       <div v-for="a in active" :key="a.config_id + a.file" class="card mb-2">
         <div class="card-body py-2">
           <div class="d-flex justify-content-between small mb-1">
-            <span class="font-monospace text-truncate" style="max-width:60%">{{ a.file }}</span>
-            <span class="text-muted">{{ a.config_id }} · {{ Math.floor(a.progress) }}% · {{ fmtSpeed(a.speed_bps) }}</span>
+            <span class="font-monospace text-truncate" style="max-width:50%">{{ a.file }}</span>
+            <span class="d-flex align-items-center gap-2">
+              <span class="text-muted">{{ a.config_id }} · {{ Math.floor(a.progress) }}% · {{ fmtSpeed(a.speed_bps) }}</span>
+              <button class="btn btn-sm btn-outline-danger py-0 px-2" title="停止该文件的复制（不进失败重试队列）"
+                      @click="stopCopy(a)">
+                <i class="bi-stop-circle"></i> 停止
+              </button>
+            </span>
           </div>
           <div class="progress" style="height: 8px">
             <div class="progress-bar progress-bar-striped progress-bar-animated" :style="{ width: Math.min(100, Math.max(0, a.progress)) + '%' }"></div>
@@ -45,8 +57,14 @@
             <td class="text-truncate text-danger" style="max-width:200px">{{ t.last_error }}</td>
             <td>
               <button class="btn btn-sm btn-outline-primary me-1" @click="retry(t.id)"
-                      :disabled="t.state === 'running' || t.state === 'succeeded'">
+                      :disabled="t.state === 'running' || t.state === 'succeeded' || t.state === 'canceled'"
+                      :title="t.state === 'canceled' ? '已取消的任务随下轮同步自动恢复，无需重试' : ''">
                 <i class="bi-arrow-repeat"></i> 重试
+              </button>
+              <button class="btn btn-sm btn-outline-warning me-1" @click="cancelTask(t)"
+                      :disabled="t.state === 'succeeded' || t.state === 'canceled'"
+                      :title="t.state === 'running' ? '停止跟踪并尽力取消服务端任务，标记 canceled' : '停止后续重试并标记 canceled'">
+                <i class="bi-stop-circle"></i> {{ t.state === 'running' ? '停止' : '取消' }}
               </button>
               <button class="btn btn-sm btn-outline-danger" @click="removeTask(t)"
                       :disabled="t.state === 'running'">
@@ -64,7 +82,7 @@
 </template>
 
 <script setup>
-import { ref, onMounted, onUnmounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import ModuleCard from '../components/ModuleCard.vue'
 import ModuleConfigEditor from '../components/ModuleConfigEditor.vue'
 import { useRunningPoll } from '../useRunningPoll.js'
@@ -82,7 +100,8 @@ function stateBadge(state) {
     running: 'bg-primary',
     succeeded: 'bg-success',
     failed: 'bg-warning text-dark',
-    dead_letter: 'bg-danger'
+    dead_letter: 'bg-danger',
+    canceled: 'bg-dark'
   }[state] || 'bg-secondary'
 }
 
@@ -117,6 +136,49 @@ async function removeTask(t) {
   if (!res.ok) {
     const d = await res.json().catch(() => ({}))
     alert(d.error || '删除失败')
+  }
+  load()
+}
+
+// activeConfigs 当前在复制涉及的配置 ID（去重）：「停止该配置全部」入口
+const activeConfigs = computed(() => [...new Set(active.value.map(a => a.config_id))])
+
+async function stopCopy(a) {
+  const res = await fetch('/api/sync/cancel', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ config_id: a.config_id, file: a.file })
+  })
+  if (!res.ok) {
+    const d = await res.json().catch(() => ({}))
+    alert(d.error || '停止失败')
+  }
+  loadActive()
+}
+
+async function stopConfigAll(cid) {
+  if (!confirm(`确定停止配置“${cid}”的全部复制吗？排队中的文件将被跳过，已提交的将尽力取消服务端任务；均不进失败重试队列。`)) return
+  const res = await fetch('/api/sync/cancel', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ config_id: cid })
+  })
+  if (!res.ok) {
+    const d = await res.json().catch(() => ({}))
+    alert(d.error || '停止失败')
+  }
+  loadActive()
+}
+
+// cancelTask 队列任务取消：停止后续重试并标记 canceled（running 行即「停止」）；
+// 与「删除」不同，canceled 行保留在队列中可追溯、可删除
+async function cancelTask(t) {
+  const label = t.state === 'running' ? '停止' : '取消'
+  if (!confirm(`确定${label}任务“${t.dst_path}”吗？${label}后不再重试，任务将标记为 canceled（可随时删除）。`)) return
+  const res = await fetch(`/api/sync/queue/cancel/${t.id}`, { method: 'POST' })
+  if (!res.ok) {
+    const d = await res.json().catch(() => ({}))
+    alert(d.error || `${label}失败`)
   }
   load()
 }

@@ -23,7 +23,7 @@ type SyncTask struct {
 	DstPath      string    `json:"dst_path"`
 	RawURL       string    `json:"raw_url"`
 	AlistTaskID  string    `json:"alist_task_id"`
-	State        string    `json:"state"` // pending, running, succeeded, failed, dead_letter
+	State        string    `json:"state"` // pending, running, succeeded, failed, dead_letter, canceled
 	Attempts     int       `json:"attempts"`
 	LastError    string    `json:"last_error"`
 	DeleteSrc    bool      `json:"delete_src"`
